@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.pan.wxremark"
+    android:versionCode="13"
+    android:versionName="2.2">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+
+    <application
+        android:label="微信好友日期备注"
+        android:allowBackup="false">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="微信好友日期备注">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <provider
+            android:name=".CommandProvider"
+            android:authorities="com.pan.wxremark.provider"
+            android:exported="true" />
+
+        <meta-data android:name="xposedmodule" android:value="true" />
+        <meta-data android:name="xposeddescription"
+            android:value="适配微信8.0.81: 按官方添加时间rcontact.createTime(真机已确认)给好友备注追加日期, 存量全改, 幂等, 改前备份; 界面双按钮添加/删除日期后缀; 1.3按添加年月分标签组(YYYY-MM); 1.4指令以root文件触发为主Provider为辅, 界面读微信日志显示结果, 分/删标签后清ContactLabelCache促使标签页刷新; 1.5标签守护每60秒检查月份标签被服务器同步删掉后自动重建(复用残留旧ID)并保守拦截只删月份标签的同步删除; 1.6日期守护删除模式每60秒再删被同步恢复的备注日期后缀并改写同步写入的conRemark; 1.9无root版:按钮直发广播指令给本空间微信,微信执行后广播回报结果,分身空间各装一份模块App各点各的; 2.0月份标签启用时另建无日期后缀标签收备注没有YYYY-MM-DD后缀的好友,守护同步成员,删月份标签一并删除; 2.2核心去除legacy类引用修998工作空间API102注入静默失败,三回调多点触发,早期日志多路径兜底" />
+        <meta-data android:name="xposedminversion" android:value="82" />
+        <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+    </application>
+</manifest>
