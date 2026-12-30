@@ -50,5 +50,20 @@ public class MainHookLegacy implements IXposedHookLoadPackage {
                     });
             return r == null ? 0 : r.size();
         }
+        @Override public int hookConstructors(Class<?> clazz,
+                                              final MainHook.HookCallback cb) {
+            Set<XC_MethodHook.Unhook> r = XposedBridge.hookAllConstructors(
+                    clazz, new XC_MethodHook() {
+                        @Override protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                MainHook.HookParam p = new MainHook.HookParam();
+                                p.thisObject = param.thisObject;
+                                p.args = param.args;
+                                cb.after(p, param.getResult());
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+            return r == null ? 0 : r.size();
+        }
     }
 }

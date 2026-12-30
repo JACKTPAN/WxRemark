@@ -1,0 +1,6 @@
+id=wxremark_zygisk
+name=WxRemark Zygisk
+version=v1.9
+versionCode=10
+author=Pan
+description=微信好友日期备注 (Zygisk 注入版, 不依赖 LSPosed, 支持主空间/999/998)

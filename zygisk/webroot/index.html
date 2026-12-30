@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WxRemark</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; background: #111; color: #eee; }
+  h2 { margin: 4px 0 12px; }
+  .row { display: flex; gap: 8px; margin: 8px 0; flex-wrap: wrap; }
+  button { flex: 1; min-width: 70px; padding: 12px 6px; border: 0; border-radius: 10px;
+           background: #2a2a2a; color: #eee; font-size: 15px; }
+  button:active { background: #07c160; }
+  button.sel { background: #07c160; color: #fff; }
+  #log { white-space: pre-wrap; word-break: break-all; background: #1a1a1a;
+         border-radius: 10px; padding: 10px; font-size: 12px; height: 42vh;
+         overflow-y: auto; }
+  .hint { color: #999; font-size: 13px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<h2>WxRemark 好友日期备注</h2>
+<div class="hint">操作空间（指令发给该空间微信）：</div>
+<div class="row" id="spaces"></div>
+<div class="hint">注入空间（改完需重启对应微信生效）：</div>
+<div class="row" id="inject"></div>
+<div class="row">
+  <button data-action="add">添加日期</button>
+  <button data-action="remove">删除日期</button>
+</div>
+<div class="row">
+  <button data-action="label_add">按月份分标签</button>
+  <button data-action="label_remove">删除月份标签</button>
+</div>
+<div class="row">
+  <button id="refresh">刷新日志</button>
+  <button id="restart">重启该空间微信</button>
+</div>
+<div id="log">加载中…</div>
+<script>
+// 兼容两种 KernelSU WebUI API: 全局 ksu.exec 回调式 / kernelsu 模块 Promise 式
+let _exec = null, _toast = (m) => {};
+async function initApi() {
+  if (window.ksu && window.ksu.exec) {
+    _exec = (cmd) => new Promise((resolve) => {
+      const cb = 'cb_' + Math.random().toString(36).slice(2);
+      window[cb] = (errno, stdout, stderr) => {
+        delete window[cb];
+        resolve({errno, stdout, stderr});
+      };
+      window.ksu.exec(cmd, '{}', cb);
+    });
+    if (window.ksu.toast) _toast = (m) => window.ksu.toast(m);
+    return 'global-ksu';
+  }
+  const mod = await import('kernelsu');
+  _exec = mod.exec;
+  if (mod.toast) _toast = mod.toast;
+  return 'kernelsu-module';
+}
+function exec(cmd){ return _exec(cmd); }
+function toast(m){ _toast(m); }
+const CFG = '/data/adb/modules/wxremark_zygisk/config.txt';
+const NAMES = {'0':'主空间','999':'999 双开','998':'998 工作','997':'997'};
+let user = '998';
+let injectUsers = new Set(['0','999','998']);
+const logEl = document.getElementById('log');
+function spaceName(u){ return NAMES[u] || ('空间 ' + u); }
+async function run(cmd) {
+  const r = await exec(cmd);
+  return (r.stdout || '') + (r.stderr || '');
+}
+function renderSpaces(users) {
+  if (!users.includes(user)) user = users[users.length - 1];
+  const sp = document.getElementById('spaces');
+  sp.innerHTML = '';
+  users.forEach(u => {
+    const b = document.createElement('button');
+    b.textContent = spaceName(u);
+    if (u === user) b.classList.add('sel');
+    b.onclick = () => {
+      sp.querySelectorAll('button').forEach(x => x.classList.remove('sel'));
+      b.classList.add('sel'); user = u; refreshLog();
+    };
+    sp.appendChild(b);
+  });
+  const inj = document.getElementById('inject');
+  inj.innerHTML = '';
+  users.forEach(u => {
+    const b = document.createElement('button');
+    b.textContent = spaceName(u);
+    b.dataset.inject = u;
+    if (injectUsers.has(u)) b.classList.add('sel');
+    b.onclick = async () => {
+      if (injectUsers.has(u)) injectUsers.delete(u); else injectUsers.add(u);
+      await run("echo 'users=" + [...injectUsers].join(',') + "' > " + CFG);
+      toast('注入空间: ' + ([...injectUsers].join(',') || '无'));
+      renderSpaces(users);
+    };
+    inj.appendChild(b);
+  });
+}
+async function refreshLog() {
+  try {
+    const out = await run('tail -n 60 /data/user/' + user +
+      '/com.tencent.mm/files/wxremark.log 2>/dev/null || echo 暂无日志');
+    logEl.textContent = out;
+    logEl.scrollTop = logEl.scrollHeight;
+  } catch (e) { logEl.textContent = '日志读取失败: ' + e; }
+}
+document.querySelectorAll('[data-action]').forEach(b => {
+  b.onclick = async () => {
+    await run('am broadcast --user ' + user +
+      ' -a com.pan.wxremark.COMMAND --es action ' + b.dataset.action +
+      ' --el ts ' + Date.now());
+    toast('已发送: ' + b.textContent);
+    setTimeout(refreshLog, 3000);
+  };
+});
+document.getElementById('refresh').onclick = refreshLog;
+document.getElementById('restart').onclick = async () => {
+  await run('am force-stop --user ' + user +
+    ' com.tencent.mm; monkey -p com.tencent.mm --user ' + user +
+    ' -c android.intent.category.LAUNCHER 1');
+  toast('已重启微信');
+  setTimeout(refreshLog, 5000);
+};
+(async () => {
+  // 先渲染默认三空间, 再扫描实际空间更新
+  renderSpaces(['0','999','998']);
+  try { await initApi(); }
+  catch (e) { logEl.textContent = 'WebUI API 初始化失败: ' + e; return; }
+  try {
+    const cfg = await run('cat ' + CFG + ' 2>/dev/null');
+    const m = cfg.match(/users=([0-9,]*)/);
+    if (m) injectUsers = new Set(m[1].split(',').filter(Boolean));
+    let users = [];
+    try {
+      const txt = await (await fetch('spaces.txt')).text();
+      users = txt.split(/\s+/).filter(x => /^\d+$/.test(x));
+    } catch (e) {}
+    if (!users.length) {
+      const out = await run('ls /data/user/ 2>/dev/null');
+      const ids = out.split(/\s+/).filter(x => /^\d+$/.test(x));
+      for (const id of ids) {
+        const chk = await run('test -d /data/user/' + id +
+          '/com.tencent.mm && echo yes');
+        if (chk.includes('yes')) users.push(id);
+      }
+      if (!users.length) logEl.textContent = '未扫描到空间, ls 输出: [' + out + ']';
+    }
+    if (users.length) {
+      users.sort((a,b) => a - b);
+      renderSpaces(users);
+    }
+  } catch (e) {
+    logEl.textContent = '扫描空间失败: ' + e;
+  }
+  refreshLog();
+})();
+</script>
+</body>
+</html>

@@ -315,3 +315,41 @@ ClassLoader 重试 WCDB hook；③ 早期日志多路径兜底：
   一直未捕获（日志无 `captured EnMicroMsg.db`，指令排队
   `broadcast queued until db captured`），所以 998 里点按钮
   不执行。997/998 为 MiApp 工作模式分区，999 为系统分身。
+
+## 2.3 (998 数据库捕获修复, 未真机实测)
+
+针对 2026-12-31 998 日志: API 102 注入、WCDB 方法 Hook、广播接收
+都成功, 但始终无 `captured EnMicroMsg.db`, 指令一直
+`broadcast queued until db captured`, 且微信进程多次重启后队列丢失。
+
+- Hook 按 ClassLoader identity 去重而非全局布尔: onPackageLoaded 的
+  defaultClassLoader 先 Hook 成功后, onPackageReady /
+  Application.onCreate 的正式 ClassLoader 仍会再 Hook, 避免挂在
+  没人调用的那份 WCDB 类上;
+- 捕获兜底扩到构造器 + `rawQuery`/`query`/`compileStatement`/
+  `beginTransaction*` (thisObject 即实例), 打开时机错过、只读不写
+  也能捕获;
+- 路径判断大小写不敏感; 路径对不上时查一次 `rcontact` 表兜底
+  认库, 并记录被拒候选路径与每种方法首次命中 (`wcdb hit ...`),
+  下次日志能直接区分"回调没触发"还是"被过滤挡掉";
+- 待执行指令改多条队列并落盘 `wxremark_pending.txt`, 进程重启
+  不丢, 捕获后顺序补执行;
+- 已捕获实例的热路径直接返回, 不再每次写库都反射 `getPath`。
+
+Pan 确认: 2.3 装到 998 覆盖 2.2, 强停 998 微信重开并进入主界面
+等 30 秒, 看日志应有 `wcdb hit ...` 与 `captured EnMicroMsg.db`;
+再点「添加日期」, 应执行而不是排队。若仍无 `wcdb hit`, 说明微信
+主进程根本没走 WCDB Java 层 (或账号未登录进主界面); 若有 hit
+但 candidate rejected, 把那行 path 发回。
+
+## Zygisk 版 (zygisk/)
+
+不依赖 LSPosed 的 Zygisk 注入版，与 LSPosed 版共用 `MainHook` 核心逻辑：
+native 层注入 `com.tencent.mm` 进程，加载 dex 后用 Pine 做 Java 方法 Hook，
+KernelSU WebUI 提供操作界面（空间扫描、注入空间选择、添加/删除日期、月份标签、日志）。
+
+构建：`bash zygisk/build-zygisk.sh`（需 JDK、Android SDK/NDK、Pine AAR，见脚本注释）。
+刷入需 KernelSU + Zygisk 实现（如 ZygiskSU/Zygisk Next），与 LSPosed 版不要同时启用。
+
+已知问题：主空间微信可能卡死（排查中）；998 空间若有 tinker 热补丁，
+补丁代码绕过 WCDB Java 类，两个版本都无法捕获账号库，需禁用补丁。

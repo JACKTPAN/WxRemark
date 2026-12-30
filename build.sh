@@ -43,11 +43,11 @@ if [ ! -f signing.keystore ]; then
 fi
 "$BT/apksigner" sign --ks signing.keystore --ks-key-alias wxremark \
   --ks-pass "pass:${WXREMARK_KS_PASS:?set WXREMARK_KS_PASS}" --key-pass "pass:${WXREMARK_KS_PASS}" \
-  --out WxRemark-2.2.apk build/aligned.apk
+  --out WxRemark-2.12.apk build/aligned.apk
 
 echo "== verify =="
-"$BT/apksigner" verify --verbose WxRemark-2.2.apk
-"$BT/aapt" dump badging WxRemark-2.2.apk | head -5
-unzip -l WxRemark-2.2.apk
-ls -lh WxRemark-2.2.apk
-sha256sum WxRemark-2.2.apk
+"$BT/apksigner" verify --verbose WxRemark-2.12.apk
+"$BT/aapt" dump badging WxRemark-2.12.apk | head -5
+unzip -l WxRemark-2.12.apk
+ls -lh WxRemark-2.12.apk
+sha256sum WxRemark-2.12.apk

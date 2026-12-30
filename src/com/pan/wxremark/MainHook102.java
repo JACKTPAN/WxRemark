@@ -2,6 +2,7 @@ package com.pan.wxremark;
 
 import android.content.pm.ApplicationInfo;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Executable;
 import java.lang.reflect.Method;
 import java.util.List;
@@ -100,7 +101,20 @@ public class MainHook102 extends XposedModule {
             }
             return n;
         }
+        @Override public int hookConstructors(Class<?> clazz,
+                                              final MainHook.HookCallback cb) {
+            int n = 0;
+            for (Constructor<?> c : clazz.getDeclaredConstructors()) {
+                hookOne(c, cb);
+                n++;
+            }
+            return n;
+        }
         private void hookOne(Executable exec, final MainHook.HookCallback cb) {
+            // 2.9: API102 必须显式 deoptimize, 否则已被 ART 编译/内联的
+            // app 方法调用会绕过 Hook (998 日志: 框架类方法能命中,
+            // 微信 app 类方法零命中; legacy XposedBridge 会自动处理)
+            try { xi.deoptimize(exec); } catch (Throwable ignored) {}
             xi.hook(exec).intercept(new XposedInterface.Hooker() {
                 @Override public Object intercept(XposedInterface.Chain chain)
                         throws Throwable {

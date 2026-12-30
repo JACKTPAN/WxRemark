@@ -1,0 +1,8 @@
+build/
+libs/
+signing.keystore
+*.apk
+*.apk.idsig
+zygisk/build/
+zygisk/classes.dex
+zygisk/zygisk/

@@ -21,6 +21,7 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.WeakHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -172,8 +173,11 @@ public class MainHook {
     // 1.9: 执行结果广播回报给模块 App (无 root, 界面不再读日志文件)
     static final String RESULT_ACTION = "com.pan.wxremark.RESULT";
     private final AtomicBoolean receiverRegistered = new AtomicBoolean(false);
-    private volatile String pendingBroadcastAction = null;
-    private volatile long pendingBroadcastTs = 0L;
+    // 2.3: 待执行指令队列 (多条, 落盘; 旧版单槽位会被后到指令覆盖,
+    // 微信进程重启即丢失, 日志里 998 三次重启排队的 add 全没了)
+    private final List<String> pendingActions =
+            Collections.synchronizedList(new ArrayList<String>());
+    private final AtomicBoolean pendingLoadedFromFile = new AtomicBoolean(false);
     private volatile String lastBroadcastKey = "";
     private volatile long lastBroadcastAt = 0L;
     // 2.1: 998 分身不生效修复。双入口 (legacy + libxposed API 102)
@@ -190,8 +194,22 @@ public class MainHook {
     /** Hook 安装抽象: legacy 走 XposedBridge, API 102 走 XposedInterface.hook */
     interface HookInstaller {
         int hookAll(Class<?> clazz, String methodName, HookCallback cb);
+        int hookConstructors(Class<?> clazz, HookCallback cb);
         String name();
     }
+    // 2.3: 已 Hook 过的 ClassLoader (按 identity 去重)。旧版只用一个
+    // wcdbHooked 布尔: API102 在 onPackageLoaded 先用 defaultClassLoader
+    // Hook 成功后, onPackageReady / Application.onCreate 带来的正式
+    // ClassLoader 就被跳过; 若两者加载的是两份 WCDB 类, Hook 挂在
+    // 没人调用的那份上, 日志只见 hooked 不见 captured (998 现象)。
+    private final Set<ClassLoader> hookedClassLoaders = Collections.synchronizedSet(
+            Collections.newSetFromMap(new WeakHashMap<ClassLoader, Boolean>()));
+    // 2.3 诊断: 每种方法首次命中、每个被拒候选库只记一行, 不刷屏
+    private final Set<String> loggedHookHits =
+            Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final Set<Object> checkedDbCandidates = Collections.synchronizedSet(
+            Collections.newSetFromMap(new WeakHashMap<Object, Boolean>()));
+    private final ThreadLocal<Boolean> captureCheckGuard = new ThreadLocal<Boolean>();
     /** 自有 Hook 参数 (2.2: 不引用 legacy XC_MethodHook, API102 注入时
      *  框架可能不提供 de.robv 类, 引用会导致核心类加载失败且无日志) */
     static class HookParam {
@@ -234,7 +252,7 @@ public class MainHook {
         if (!first) {
             // 后续回调 (如 onPackageReady 带更好的 ClassLoader) 允许重试
             log("re-entry via " + entry + ": retry hook if not hooked yet");
-            if (!wcdbHooked.get() && cl != null) hookWcdb(cl);
+            if (cl != null) hookWcdb(cl);
             hookApplication(cl);
             return;
         }
@@ -242,6 +260,7 @@ public class MainHook {
                 + " installer=" + (inst == null ? null : inst.name())
                 + " (target WeChat 8.0.81)");
         hookApplication(cl);
+        watchClassLoaders();
         final ClassLoader fcl = cl;
         if (cl == null || hookWcdb(cl) == 0) {
             Thread retry = new Thread(new Runnable() {
@@ -307,8 +326,12 @@ public class MainHook {
                         if (param.thisObject != null) {
                             c = param.thisObject.getClass().getClassLoader();
                         }
-                        hookWcdb(c);
+                        hookWcdbForce(c);
                         registerCommandReceiver();
+                        loadPendingFromFile();
+                        logDbFiles("onCreate");
+                        logOpenDbFds("onCreate");
+                        logEnvDiag();
                     } catch (Throwable t) { log("app onCreate hook err: " + t); }
                 }
             });
@@ -320,12 +343,100 @@ public class MainHook {
 
     // ---------- Hook WCDB 捕获 EnMicroMsg.db ----------
 
+    private static final AtomicBoolean clWatchInstalled = new AtomicBoolean(false);
+    private static final ThreadLocal<Boolean> inHookWcdb = new ThreadLocal<Boolean>();
+
+    /** 2.10: 监视其它 ClassLoader 加载 WCDB 类。主空间 api102 能靠
+     *  wcdb.database.SQLiteDatabase.<init> 捕获, 998 零命中, 怀疑 998
+     *  微信用另一个 loader 的类副本开库; 发现就对那个 loader 再装 Hook。 */
+    private void watchClassLoaders() {
+        if (!clWatchInstalled.compareAndSet(false, true)) return;
+        try {
+            int n = installer.hookAll(ClassLoader.class, "loadClass",
+                    new HookCallback() {
+                @Override public boolean before(HookParam param) {
+                    try {
+                        if (Boolean.TRUE.equals(inHookWcdb.get())) return false;
+                        if (param.args == null || param.args.length == 0
+                                || !(param.args[0] instanceof String)) return false;
+                        String name = (String) param.args[0];
+                        if (!name.equals("com.tencent.wcdb.database.SQLiteDatabase")
+                                && !name.equals("com.tencent.wcdb.core.Database")
+                                && !name.equals("com.tencent.wcdb.compat.SQLiteDatabase")) {
+                            return false;
+                        }
+                        final ClassLoader loader = (ClassLoader) param.thisObject;
+                        if (hookedClassLoaders.contains(loader)) return false;
+                        log("wcdb class " + name + " loaded by other loader "
+                                + loader + " id=" + System.identityHashCode(loader)
+                                + ", installing hooks there");
+                        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                            @Override public void run() { hookWcdb(loader); }
+                        });
+                    } catch (Throwable ignored) {}
+                    return false;
+                }
+                @Override public void after(HookParam param, Object result) {}
+            });
+            log("classloader watch installed x" + n);
+        } catch (Throwable t) {
+            log("classloader watch err: " + t);
+        }
+    }
+
     private int hookWcdb(ClassLoader cl) {
-        if (wcdbHooked.get()) return 1;
+        if (Boolean.TRUE.equals(inHookWcdb.get())) return 0;
+        inHookWcdb.set(Boolean.TRUE);
+        try { return hookWcdbInner(cl); }
+        finally { inHookWcdb.remove(); }
+    }
+
+    private volatile int wcdbClassIdentity = 0;
+
+    /** 2.12: Application.onCreate 时复查 WCDB 类 identity。998 有 tinker
+     *  热补丁 (主空间/999 无), 补丁 dex 可能在我们早期 Hook 之后才插入,
+     *  之后定义的 WCDB 类是另一份; identity 变了就重新 Hook。 */
+    private void hookWcdbForce(ClassLoader cl) {
+        try {
+            Class<?> cls = Class.forName(
+                    "com.tencent.wcdb.database.SQLiteDatabase", false, cl);
+            int id = System.identityHashCode(cls);
+            log("hookWcdbForce wcdbClassId=" + id
+                    + " firstId=" + wcdbClassIdentity
+                    + " loader=" + cls.getClassLoader());
+            if (id != wcdbClassIdentity) {
+                hookedClassLoaders.remove(cl);
+                hookWcdb(cl);
+            }
+        } catch (Throwable t) {
+            log("hookWcdbForce err: " + t);
+            hookWcdb(cl);
+        }
+    }
+
+    private int hookWcdbInner(ClassLoader cl) {
         if (installer == null) return 0;
+        try {
+            Class<?> cls = Class.forName(
+                    "com.tencent.wcdb.database.SQLiteDatabase", false, cl);
+            int id = System.identityHashCode(cls);
+            if (wcdbClassIdentity == 0) wcdbClassIdentity = id;
+            log("hookWcdb wcdbClassId=" + id + " loader=" + cls.getClassLoader());
+        } catch (Throwable ignored) {}
+        if (cl != null && hookedClassLoaders.contains(cl)) return 1;
         String[] dbClasses = {
                 "com.tencent.wcdb.database.SQLiteDatabase",
                 "com.tencent.wcdb.database.SQLiteOpenHelper",
+                // 2.4: 998 日志 40 个 WCDB 方法零命中, 扩候选类排查
+                // 微信是否走了 compat / 系统 SQLite / 其他封装层
+                "com.tencent.wcdb.compat.SQLiteDatabase",
+                "com.tencent.wcdb.compat.SQLiteOpenHelper",
+                "android.database.sqlite.SQLiteDatabase",
+                "android.database.sqlite.SQLiteOpenHelper",
+                // 2.8: 新版 WCDB 核心 API (998 日志确认微信走这层,
+                // 老 compat SQLiteDatabase 零调用)
+                "com.tencent.wcdb.core.Database",
+                "com.tencent.wcdb.core.Handle",
         };
         String[] methods = {"openDatabase", "openOrCreateDatabase",
                 "getWritableDatabase", "getReadableDatabase", "create",
@@ -334,17 +445,35 @@ public class MainHook {
                 // 1.5: 拦截服务器同步删除本地月份标签 (见 beforeHookedMethod)
                 "delete", "deleteWithOnConflict",
                 // 1.6: 删除模式下改写同步写入的 conRemark 日期后缀
-                "update", "insert", "replace"};
+                "update", "insert", "replace",
+                // 2.3: 打开时机错过时的读/事务兜底捕获 (thisObject 即实例)。
+                // 旧版只有写操作兜底, 微信若只读不写就永远捕获不到。
+                "rawQuery", "query", "compileStatement",
+                "beginTransaction", "beginTransactionWithListener",
+                // 2.8 core.Database / Handle 捕获入口
+                "getHandle", "getDatabase", "isOpened"};
         int hooked = 0;
         for (String cn : dbClasses) {
             Class<?> clazz = null;
             try { clazz = Class.forName(cn, false, cl); } catch (Throwable t) { log("findClass fail " + cn + ": " + t); }
             if (clazz == null) { log("class not found: " + cn); continue; }
+            log("db class found: " + cn + " classId="
+                    + System.identityHashCode(clazz)
+                    + " loader=" + clazz.getClassLoader()
+                    + " loaderId=" + System.identityHashCode(clazz.getClassLoader()));
             for (String m : methods) {
                 try {
                     final String methodName = m;
                     int n = installer.hookAll(clazz, m, new HookCallback() {
                         @Override public boolean before(HookParam param) {
+                            if (loggedHookHits.add("before:" + methodName + ":"
+                                    + (param.thisObject == null ? "static"
+                                       : param.thisObject.getClass().getName()))) {
+                                log("wcdb before hit method=" + methodName
+                                        + " this=" + (param.thisObject == null
+                                                ? "static"
+                                                : param.thisObject.getClass().getName()));
+                            }
                             // 1.5 保守拦截: 只拦"目标全部是月份标签"的
                             // ContactLabel 删除; 其余一律放行, 靠守护恢复。
                             try {
@@ -356,14 +485,14 @@ public class MainHook {
                         @Override public void after(HookParam param,
                                                     Object result) {
                             try {
-                                if (result != null && result.getClass().getName()
-                                        .contains("SQLiteDatabase")) {
-                                    onDbOpened(result);
+                                Object cand = null;
+                                if (result != null && isDbCandidate(result)) {
+                                    cand = result;
                                 } else if (param.thisObject != null
-                                        && param.thisObject.getClass().getName()
-                                        .contains("SQLiteDatabase")) {
-                                    onDbOpened(param.thisObject);
+                                        && isDbCandidate(param.thisObject)) {
+                                    cand = param.thisObject;
                                 }
+                                if (cand != null) onDbOpened(cand, methodName);
                             } catch (Throwable t) { log("onDbOpened err: " + t); }
                         }
                     });
@@ -376,7 +505,38 @@ public class MainHook {
                 }
             }
         }
-        if (hooked > 0) wcdbHooked.set(true);
+        // 2.3: 构造器兜底。openDatabase 等静态入口若被微信内部路径
+        // 绕过, 实例构造时仍能拿到 thisObject (路径此时通常已写入)。
+        try {
+            int n = 0;
+            for (String ctorCls : new String[]{
+                    "com.tencent.wcdb.database.SQLiteDatabase",
+                    "com.tencent.wcdb.core.Database"}) {
+            Class<?> dbCls = Class.forName(ctorCls, false, cl);
+            n += installer.hookConstructors(dbCls, new HookCallback() {
+                @Override public boolean before(HookParam param) { return false; }
+                @Override public void after(HookParam param, Object result) {
+                    try {
+                        if (param.thisObject != null) {
+                            onDbOpened(param.thisObject, "<init>");
+                        }
+                    } catch (Throwable t) { log("onDbOpened <init> err: " + t); }
+                }
+            });
+            }
+            if (n > 0) {
+                hooked += n;
+                log("hooked SQLiteDatabase/core.Database <init> x" + n);
+            }
+        } catch (Throwable t) {
+            log("hook constructors fail: " + t);
+        }
+        if (hooked > 0) {
+            wcdbHooked.set(true);
+            if (cl != null) hookedClassLoaders.add(cl);
+            log("hookWcdb done cl=" + cl + " clId="
+                    + System.identityHashCode(cl) + " hooked=" + hooked);
+        }
         if (hooked == 0) {
             log("WARNING: no WCDB method hooked; WeChat version may have changed "
                     + "WCDB class/method names, module will not capture database.");
@@ -384,19 +544,197 @@ public class MainHook {
         return hooked;
     }
 
-    private void onDbOpened(Object db) {
+    private boolean isDbCandidate(Object o) {
+        String n = o.getClass().getName();
+        return n.contains("SQLiteDatabase")
+                || n.equals("com.tencent.wcdb.core.Database");
+    }
+
+    private volatile WeakReference<Object> coreDbRef;
+
+    /** 2.8: core.Database 适配器, 把新版 WCDB 核心 API 包装成
+     *  本模块一直用的 rawQuery/execSQL/事务接口。 */
+    class CoreDbAdapter {
+        final Object coreDb;
+        final String path;
+        Object txHandle;
+        boolean txSuccessful;
+        CoreDbAdapter(Object coreDb, String path) {
+            this.coreDb = coreDb;
+            this.path = path;
+        }
+        public String getPath() { return path; }
+        public boolean isOpen() {
+            try {
+                Object r = invoke(coreDb, "isOpened");
+                return r == null || Boolean.TRUE.equals(r);
+            } catch (Throwable t) { return true; }
+        }
+        private Object newHandle() throws Exception {
+            return txHandle != null ? txHandle : invoke(coreDb, "getHandle");
+        }
+        private void bindArgs(Object stmt, Object[] args) throws Exception {
+            if (args == null) return;
+            for (int i = 0; i < args.length; i++) {
+                Object a = args[i];
+                int idx = i + 1;
+                if (a == null) invoke(stmt, "bindNull", idx);
+                else if (a instanceof byte[]) invoke(stmt, "bindBLOB", a, idx);
+                else if (a instanceof Double || a instanceof Float)
+                    invoke(stmt, "bindDouble", ((Number) a).doubleValue(), idx);
+                else if (a instanceof Number)
+                    invoke(stmt, "bindInteger", ((Number) a).longValue(), idx);
+                else invoke(stmt, "bindText", String.valueOf(a), idx);
+            }
+        }
+        public Cursor rawQuery(String sql, String[] args) throws Exception {
+            Object handle = newHandle();
+            Object stmt = null;
+            try {
+                stmt = invoke(handle, "prepareNewStatement", sql);
+                bindArgs(stmt, args);
+                int cols = ((Number) invoke(stmt, "getColumnCount")).intValue();
+                String[] names = new String[cols];
+                for (int i = 0; i < cols; i++) {
+                    Object n = invoke(stmt, "getColumnName", i);
+                    names[i] = n == null ? ("col" + i) : String.valueOf(n);
+                }
+                android.database.MatrixCursor cur =
+                        new android.database.MatrixCursor(names);
+                invoke(stmt, "step");
+                while (!Boolean.TRUE.equals(invoke(stmt, "isDone"))) {
+                    Object[] row = new Object[cols];
+                    for (int i = 0; i < cols; i++) {
+                        row[i] = invoke(stmt, "getText", i);
+                    }
+                    cur.addRow(row);
+                    invoke(stmt, "step");
+                }
+                return cur;
+            } finally {
+                if (stmt != null) {
+                    try { invoke(stmt, "finalizeStatement"); } catch (Throwable ignored) {}
+                }
+                if (txHandle == null && handle != null) {
+                    try { invoke(handle, "close"); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        public void execSQL(String sql, Object[] args) throws Exception {
+            Object handle = newHandle();
+            Object stmt = null;
+            try {
+                stmt = invoke(handle, "prepareNewStatement", sql);
+                bindArgs(stmt, args);
+                invoke(stmt, "step");
+            } finally {
+                if (stmt != null) {
+                    try { invoke(stmt, "finalizeStatement"); } catch (Throwable ignored) {}
+                }
+                if (txHandle == null && handle != null) {
+                    try { invoke(handle, "close"); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        public void beginTransaction() throws Exception {
+            txHandle = invoke(coreDb, "getHandle");
+            txSuccessful = false;
+            execSQL("BEGIN", null);
+        }
+        public void setTransactionSuccessful() { txSuccessful = true; }
+        public void endTransaction() throws Exception {
+            try {
+                execSQL(txSuccessful ? "COMMIT" : "ROLLBACK", null);
+            } finally {
+                Object h = txHandle;
+                txHandle = null;
+                if (h != null) {
+                    try { invoke(h, "close"); } catch (Throwable ignored) {}
+                }
+            }
+        }
+    }
+
+    private void onDbOpened(Object db, String source) {
         if (db == null) return;
+        // 本模块自己查表/写库触发的回调直接放行, 防递归
+        if (Boolean.TRUE.equals(captureCheckGuard.get())) return;
+        Object cur = dbRef == null ? null : dbRef.get();
+        if (cur == db) return; // 已捕获同一实例: 热路径零开销
+        if (coreDbRef != null && coreDbRef.get() == db) return;
+        if (checkedDbCandidates.contains(db)) return; // 已判定非目标库
         String path = null;
         try {
             Object p = invoke(db, "getPath");
             if (p != null) path = String.valueOf(p);
-        } catch (Throwable ignored) {}
-        if (path == null || !path.contains("EnMicroMsg.db")) return;
+        } catch (Throwable t) {
+            if (loggedHookHits.add("getPathErr:" + t.getClass().getName())) {
+                log("db candidate getPath err source=" + source + " err=" + t);
+            }
+        }
+        if (loggedHookHits.add("hit:" + source)) {
+            log("wcdb hit method=" + source + " candidate="
+                    + db.getClass().getName() + " path=" + path);
+        }
+        if (path != null && path.toLowerCase(Locale.US).contains("enmicromsg.db")) {
+            captureDb(db, path, source);
+            return;
+        }
+        // 路径对不上时只查一次表结构兜底: 有 rcontact 的就是目标库
+        // (998 下路径形态/库名与主空间不同也不能漏)。path 为空多半是
+        // 构造器早期, 不标记已查, 等后续方法调用再判。
+        if (path == null) return;
+        // 1.9: 路径明确是其它库 (VoIPDB/UnEncryptNewBiz 等) 直接跳过,
+        // 不再查表兜底。兜底查询在每个库构造时同步执行, 会拖慢/卡死
+        // 微信启动 (Zygisk/Pine 下尤其明显)。只有路径含 micromsg
+        // 但库名不同才查表。
+        if (!path.toLowerCase(Locale.US).contains("micromsg")) {
+            checkedDbCandidates.add(db);
+            return;
+        }
+        if (!checkedDbCandidates.add(db)) return;
+        log("db candidate rejected source=" + source + " path=" + path
+                + " (checking rcontact fallback)");
+        Object probe = db.getClass().getName()
+                .equals("com.tencent.wcdb.core.Database")
+                ? new CoreDbAdapter(db, path) : db;
+        if (hasRcontactTable(probe)) {
+            log("db candidate accepted via rcontact fallback path=" + path);
+            captureDb(db, path, source + "/rcontact");
+        }
+    }
+
+    private boolean hasRcontactTable(Object db) {
+        Cursor c = null;
+        captureCheckGuard.set(Boolean.TRUE);
+        try {
+            Object r = invoke(db, "rawQuery",
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='rcontact'",
+                    (Object) new String[0]);
+            c = (Cursor) r;
+            return c != null && c.moveToFirst();
+        } catch (Throwable t) {
+            log("rcontact fallback check err: " + t);
+            return false;
+        } finally {
+            captureCheckGuard.remove();
+            closeQuiet(c);
+        }
+    }
+
+    private void captureDb(Object db, String path, String source) {
+        if (db.getClass().getName().equals("com.tencent.wcdb.core.Database")) {
+            coreDbRef = new WeakReference<Object>(db);
+            db = new CoreDbAdapter(db, path);
+            log("captured via core.Database adapter source=" + source);
+        }
         boolean first = (dbRef == null || dbRef.get() != db);
         dbRef = new WeakReference<Object>(db);
         dbPath = path;
-        filesDir = deriveFilesDir(path);
-        if (first) log("captured EnMicroMsg.db: " + path + " filesDir=" + filesDir);
+        File derived = deriveFilesDir(path);
+        if (derived != null) filesDir = derived;
+        if (first) log("captured EnMicroMsg.db: " + path
+                + " source=" + source + " filesDir=" + filesDir);
         // 进程重启后按本地停用标记恢复删除模式 (守护/拦截热路径缓存)
         if (filesDir != null
                 && new File(filesDir, "wxremark_disable.txt").exists()) {
@@ -404,19 +742,264 @@ public class MainHook {
             if (!"remove".equals(providerMode)) providerMode = "remove";
         }
         registerCommandReceiver();
-        // 数据库捕获前先到的广播指令, 现在补执行
-        String pending = pendingBroadcastAction;
-        if (pending != null) {
-            pendingBroadcastAction = null;
-            final Object dbFinal = db;
-            final String act = pending;
-            Thread t = new Thread(new Runnable() {
-                @Override public void run() { executeAction(dbFinal, act); }
-            }, "WxRemark-broadcast-pending");
-            t.setDaemon(true);
-            t.start();
-        }
+        drainPendingActions(db);
         scheduleScans();
+    }
+
+    // ---------- 2.3 待执行指令队列 (落盘, 进程重启不丢) ----------
+
+    private File pendingFile() {
+        File dir = filesDir != null ? filesDir : earlyFilesDir;
+        return dir == null ? null : new File(dir, "wxremark_pending.txt");
+    }
+
+    private void queuePendingAction(String action) {
+        pendingActions.add(action);
+        try {
+            File f = pendingFile();
+            if (f != null) {
+                if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                FileOutputStream out = new FileOutputStream(f, true);
+                out.write((action + "\n").getBytes("UTF-8"));
+                out.close();
+            }
+        } catch (Throwable t) { log("save pending err: " + t); }
+        log("broadcast queued until db captured: action=" + action
+                + " queue=" + pendingActions.size());
+    }
+
+    private void loadPendingFromFile() {
+        if (!pendingLoadedFromFile.compareAndSet(false, true)) return;
+        try {
+            File f = pendingFile();
+            if (f == null || !f.exists()) return;
+            BufferedReader br = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(f), "UTF-8"));
+            String line;
+            int n = 0;
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (!line.isEmpty()) { pendingActions.add(line); n++; }
+            }
+            br.close();
+            if (n > 0) log("loaded pending actions from file: n=" + n);
+        } catch (Throwable t) { log("load pending err: " + t); }
+    }
+
+    private void drainPendingActions(final Object db) {
+        loadPendingFromFile();
+        final List<String> todo = new ArrayList<String>();
+        synchronized (pendingActions) {
+            todo.addAll(pendingActions);
+            pendingActions.clear();
+        }
+        // 先清落盘队列再执行: 指令本身幂等, 宁可至多一次也不重复刷
+        try {
+            File f = pendingFile();
+            if (f != null && f.exists()) f.delete();
+        } catch (Throwable ignored) {}
+        if (todo.isEmpty()) return;
+        log("executing queued actions: " + todo);
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                for (String act : todo) executeAction(db, act);
+            }
+        }, "WxRemark-broadcast-pending");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 2.4 诊断: 账号库文件在不在。没有 MicroMsg/<hash>/EnMicroMsg.db
+     *  说明 998 微信还没登录进主界面, 数据库根本没打开, Hook 再多也没用。 */
+    private void logDbFiles(String why) {
+        try {
+            int userId = android.os.Process.myUid() / 100000;
+            File micro = new File("/data/user/" + userId
+                    + "/com.tencent.mm/MicroMsg");
+            File[] subs = micro.listFiles();
+            if (subs == null) {
+                log("dbfiles[" + why + "] MicroMsg dir unreadable/absent: " + micro);
+                return;
+            }
+            int found = 0;
+            for (File d : subs) {
+                File db = new File(d, "EnMicroMsg.db");
+                if (db.exists()) {
+                    found++;
+                    log("dbfiles[" + why + "] EnMicroMsg.db dir=" + d.getName()
+                            + " size=" + db.length()
+                            + " mtime=" + new Date(db.lastModified()));
+                }
+            }
+            log("dbfiles[" + why + "] subdirs=" + subs.length
+                    + " enMicroMsgFound=" + found);
+        } catch (Throwable t) { log("dbfiles err: " + t); }
+    }
+
+    /** 2.5 诊断: 本进程有没有打开 EnMicroMsg.db 的 fd。
+     *  有 fd 但 Hook 零命中 = 数据库在 native 层打开/操作;
+     *  没 fd = 数据库在别的进程里。 */
+    /** 2.11 诊断: 微信版本 + shared_prefs/MicroMsg 文件名清单
+     *  (只记文件名, 不记内容), 为自己开库找密钥来源做准备。 */
+    private void logEnvDiag() {
+        try {
+            Context ctx = appContext();
+            if (ctx == null) return;
+            try {
+                android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                        .getPackageInfo(ctx.getPackageName(), 0);
+                log("envdiag wechat version=" + pi.versionName
+                        + " code=" + pi.versionCode);
+            } catch (Throwable t) { log("envdiag version err " + t); }
+            File dataDir = ctx.getFilesDir().getParentFile();
+            File prefs = new File(dataDir, "shared_prefs");
+            String[] names = prefs.list();
+            if (names != null) {
+                java.util.Arrays.sort(names);
+                StringBuilder sb = new StringBuilder("envdiag shared_prefs:");
+                for (String n : names) sb.append(' ').append(n);
+                log(sb.toString());
+            }
+            File micro = new File(dataDir, "MicroMsg");
+            File[] subs = micro.listFiles();
+            if (subs != null) {
+                for (File sub : subs) {
+                    if (!sub.isDirectory()) continue;
+                    if (!new File(sub, "EnMicroMsg.db").exists()) continue;
+                    String[] fn = sub.list();
+                    if (fn != null) {
+                        java.util.Arrays.sort(fn);
+                        StringBuilder sb = new StringBuilder(
+                                "envdiag MicroMsg/" + sub.getName() + ":");
+                        for (String n : fn) sb.append(' ').append(n);
+                        log(sb.toString());
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log("envdiag err: " + t);
+        }
+    }
+
+    private void logOpenDbFds(String why) {
+        try {
+            File fdDir = new File("/proc/self/fd");
+            File[] fds = fdDir.listFiles();
+            int n = 0;
+            if (fds != null) {
+                for (File fd : fds) {
+                    try {
+                        String target = android.system.Os.readlink(fd.getPath());
+                        if (target != null && target.contains("EnMicroMsg")) {
+                            n++;
+                            log("openfd[" + why + "] " + fd.getName()
+                                    + " -> " + target);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+            log("openfd[" + why + "] enMicroMsgFds=" + n
+                    + " totalFds=" + (fds == null ? -1 : fds.length));
+        } catch (Throwable t) { log("openfd err: " + t); }
+    }
+
+    /** 2.5 自检: 模块自己用 WCDB 类开一个临时库。
+     *  若 wcdb hit 出现 selftest 路径, 说明 API102 Hook 本身正常,
+     *  是微信没走这个 Java 类; 若不出现, 是框架 Hook app 类失效。 */
+    private void selfTestWcdbHook(final ClassLoader cl) {
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    Thread.sleep(15000);
+                    scanDexForDbClasses(cl);
+                    tryInitCsoLoader(cl);
+                    Class<?> cls = Class.forName(
+                            "com.tencent.wcdb.database.SQLiteDatabase", false, cl);
+                    File dir = filesDir != null ? filesDir : earlyFilesDir;
+                    File tmp = new File(dir, "wxremark_selftest.db");
+                    log("selftest: opening " + tmp);
+                    Method m = null;
+                    for (Method mm : cls.getDeclaredMethods()) {
+                        if (mm.getName().equals("openOrCreateDatabase")
+                                && mm.getParameterTypes().length == 2
+                                && mm.getParameterTypes()[0] == String.class) {
+                            m = mm; break;
+                        }
+                    }
+                    if (m == null) { log("selftest: no openOrCreateDatabase(String,*)"); return; }
+                    m.setAccessible(true);
+                    Object db = m.invoke(null, tmp.getPath(), null);
+                    log("selftest: opened db=" + db);
+                    invoke(db, "execSQL", "CREATE TABLE IF NOT EXISTS t(a INTEGER)");
+                    invoke(db, "close");
+                    tmp.delete();
+                    new File(tmp.getPath() + "-journal").delete();
+                    log("selftest: done (look for wcdb hit path=selftest above)");
+                } catch (Throwable t) {
+                    log("selftest err: " + t);
+                }
+            }
+        }, "WxRemark-selftest");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 2.6 诊断: 枚举 base.apk 里所有 SQLite/wcdb/CsoLoader 类名,
+     *  确认微信实际数据库类是不是我们 Hook 的那份。 */
+    private void scanDexForDbClasses(ClassLoader cl) {
+        try {
+            java.lang.reflect.Field f = null;
+            Class<?> c = cl.getClass();
+            while (c != null && f == null) {
+                try { f = c.getDeclaredField("pathList"); }
+                catch (NoSuchFieldException e) { c = c.getSuperclass(); }
+            }
+            if (f == null) { log("dexclass: no pathList field"); return; }
+            f.setAccessible(true);
+            Object pathList = f.get(cl);
+            java.lang.reflect.Field ef = pathList.getClass()
+                    .getDeclaredField("dexElements");
+            ef.setAccessible(true);
+            Object[] elements = (Object[]) ef.get(pathList);
+            int shown = 0;
+            for (Object el : elements) {
+                java.lang.reflect.Field df = el.getClass()
+                        .getDeclaredField("dexFile");
+                df.setAccessible(true);
+                dalvik.system.DexFile dex = (dalvik.system.DexFile) df.get(el);
+                if (dex == null) continue;
+                java.util.Enumeration<String> en = dex.entries();
+                while (en.hasMoreElements()) {
+                    String name = en.nextElement();
+                    String low = name.toLowerCase(Locale.US);
+                    if ((low.contains("wcdb.core") || low.contains("wcdb.database")
+                            || low.contains("csoloader")) && shown < 200) {
+                        log("dexclass: " + name);
+                        shown++;
+                    }
+                }
+            }
+            log("dexclass scan done shown=" + shown);
+        } catch (Throwable t) { log("dexclass scan err: " + t); }
+    }
+
+    private void tryInitCsoLoader(ClassLoader cl) {
+        String[] candidates = {
+                "com.tencent.cso.CsoLoader",
+                "com.tencent.wcdb.core.Database",
+                "com.tencent.wcdb.core.Handle",
+                "com.tencent.wcdb.core.Statement",
+                "com.tencent.wcdb.core.PreparedStatement",
+        };
+        for (String cn : candidates) {
+            try {
+                Class<?> c = Class.forName(cn, false, cl);
+                log("csoloader found: " + cn);
+                for (Method m : c.getDeclaredMethods()) {
+                    log("csoloader method: " + m);
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     /** 1.8: 动态注册广播指令接收器 (主通道)。幂等, 失败下轮 poll 重试。 */
@@ -465,9 +1048,15 @@ public class MainHook {
         log("button broadcast received: action=" + action + " ts=" + ts);
         Object db = dbRef == null ? null : dbRef.get();
         if (db == null) {
-            pendingBroadcastAction = action;
-            pendingBroadcastTs = ts;
-            log("broadcast queued until db captured: action=" + action);
+            queuePendingAction(action);
+            logDbFiles("queued");
+            logOpenDbFds("queued");
+            // 主动用当前 Application 的 ClassLoader 再试一次 Hook
+            // (identity 去重, 同一 CL 不重复挂)
+            try {
+                Context ctx = appContext();
+                if (ctx != null) hookWcdb(ctx.getClass().getClassLoader());
+            } catch (Throwable ignored) {}
             return;
         }
         final Object dbFinal = db;
