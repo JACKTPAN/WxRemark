@@ -68,9 +68,16 @@ public class ZygiskEntry {
                 @Override public void beforeCall(Pine.CallFrame frame) {
                     try {
                         Object app = frame.thisObject;
-                        ClassLoader cl = app.getClass().getClassLoader();
-                        MainHook.instance().init("com.tencent.mm", processName,
-                                cl, dataDir, installer, "zygisk");
+                        final ClassLoader cl = app.getClass().getClassLoader();
+                        // 延迟 3 秒初始化, 避开启动期与 XMY 等模块抢 Hook
+                        new android.os.Handler(android.os.Looper.getMainLooper())
+                                .postDelayed(new Runnable() {
+                            @Override public void run() {
+                                MainHook.instance().init("com.tencent.mm",
+                                        processName, cl, dataDir, installer,
+                                        "zygisk");
+                            }
+                        }, 3000);
                     } catch (Throwable ignored) {}
                 }
             });

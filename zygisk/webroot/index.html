@@ -5,17 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WxRemark</title>
 <style>
-  body { font-family: sans-serif; margin: 16px; background: #111; color: #eee; }
+  body { font-family: sans-serif; margin: 16px; background: #fff; color: #111; }
   h2 { margin: 4px 0 12px; }
   .row { display: flex; gap: 8px; margin: 8px 0; flex-wrap: wrap; }
   button { flex: 1; min-width: 70px; padding: 12px 6px; border: 0; border-radius: 10px;
-           background: #2a2a2a; color: #eee; font-size: 15px; }
+           background: #f0f0f0; color: #111; font-size: 15px; }
   button:active { background: #07c160; }
   button.sel { background: #07c160; color: #fff; }
-  #log { white-space: pre-wrap; word-break: break-all; background: #1a1a1a;
+  #log { white-space: pre-wrap; word-break: break-all; background: #f7f7f7; color: #333;
          border-radius: 10px; padding: 10px; font-size: 12px; height: 42vh;
          overflow-y: auto; }
-  .hint { color: #999; font-size: 13px; margin-top: 10px; }
+  .hint { color: #888; font-size: 13px; margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -62,8 +62,8 @@ function exec(cmd){ return _exec(cmd); }
 function toast(m){ _toast(m); }
 const CFG = '/data/adb/modules/wxremark_zygisk/config.txt';
 const NAMES = {'0':'主空间','999':'999 双开','998':'998 工作','997':'997'};
-let user = '998';
-let injectUsers = new Set(['0','999','998']);
+let user = '0';
+let injectUsers = new Set();
 const logEl = document.getElementById('log');
 function spaceName(u){ return NAMES[u] || ('空间 ' + u); }
 async function run(cmd) {

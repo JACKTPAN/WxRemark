@@ -132,7 +132,7 @@ public class MainHook {
     // 没触发。守护: 月份标签启用时每 60 秒轻量检查月份标签是否齐全,
     // 缺失立即按好友 contactLabelIds 里残留的旧 ID 重建; 另保守拦截
     // 只针对月份/无日期后缀标签行的 ContactLabel 删除 (原有标签删除绝不拦)。
-    private static final long LABEL_WATCHDOG_INTERVAL_MS = 60_000L;
+    private static final long LABEL_WATCHDOG_INTERVAL_MS = 10_000L;
     private volatile boolean labelEnabledCache = false; // 拦截热路径用, 避免查文件
     private volatile boolean selfLabelWrite = false;    // 本模块自己删/建标签时放行
     private volatile Set<String> expectedMonths = null; // 好友年月集合 (tag 时更新)
@@ -260,7 +260,9 @@ public class MainHook {
                 + " installer=" + (inst == null ? null : inst.name())
                 + " (target WeChat 8.0.81)");
         hookApplication(cl);
-        watchClassLoaders();
+        dateRemoveModeCache = dateRemoveMode();
+        // 2.14: 不再 Hook ClassLoader.loadClass。诊断期为排查 998 加的,
+        // 它是全局热路径, 与 XMY 等微信增强模块共存时明显卡顿。
         final ClassLoader fcl = cl;
         if (cl == null || hookWcdb(cl) == 0) {
             Thread retry = new Thread(new Runnable() {
@@ -424,34 +426,22 @@ public class MainHook {
             log("hookWcdb wcdbClassId=" + id + " loader=" + cls.getClassLoader());
         } catch (Throwable ignored) {}
         if (cl != null && hookedClassLoaders.contains(cl)) return 1;
+        // 2.14 精简 Hook 面: 只挂真正用到的 database/compat 两类。
+        // 诊断期扩的 android SQLite / core / Handle / OpenHelper 全部去掉,
+        // 减少与 XMY 等模块的 Hook 冲突与启动开销。
         String[] dbClasses = {
                 "com.tencent.wcdb.database.SQLiteDatabase",
-                "com.tencent.wcdb.database.SQLiteOpenHelper",
-                // 2.4: 998 日志 40 个 WCDB 方法零命中, 扩候选类排查
-                // 微信是否走了 compat / 系统 SQLite / 其他封装层
                 "com.tencent.wcdb.compat.SQLiteDatabase",
-                "com.tencent.wcdb.compat.SQLiteOpenHelper",
-                "android.database.sqlite.SQLiteDatabase",
-                "android.database.sqlite.SQLiteOpenHelper",
-                // 2.8: 新版 WCDB 核心 API (998 日志确认微信走这层,
-                // 老 compat SQLiteDatabase 零调用)
-                "com.tencent.wcdb.core.Database",
-                "com.tencent.wcdb.core.Handle",
         };
         String[] methods = {"openDatabase", "openOrCreateDatabase",
                 "getWritableDatabase", "getReadableDatabase", "create",
-                // 兜底: 若打开时机错过, 任意写库操作也能捕获实例 (thisObject)
                 "insertWithOnConflict", "updateWithOnConflict", "execSQL",
-                // 1.5: 拦截服务器同步删除本地月份标签 (见 beforeHookedMethod)
+                // 1.5: 拦截服务器同步删除本地月份标签
                 "delete", "deleteWithOnConflict",
                 // 1.6: 删除模式下改写同步写入的 conRemark 日期后缀
                 "update", "insert", "replace",
-                // 2.3: 打开时机错过时的读/事务兜底捕获 (thisObject 即实例)。
-                // 旧版只有写操作兜底, 微信若只读不写就永远捕获不到。
-                "rawQuery", "query", "compileStatement",
-                "beginTransaction", "beginTransactionWithListener",
-                // 2.8 core.Database / Handle 捕获入口
-                "getHandle", "getDatabase", "isOpened"};
+                // 读兜底捕获 (thisObject 即实例)
+                "rawQuery"};
         int hooked = 0;
         for (String cn : dbClasses) {
             Class<?> clazz = null;
@@ -1320,6 +1310,20 @@ public class MainHook {
         // 2.0: 删掉日期后缀后, 标签启用时立即同步「无日期后缀」成员
         if (labelEnabled()) tagMonthLabels(db, true);
         reportToModule("remove", lastRemovedCount);
+        // 删除后 5/15/30 秒自动复查, 同步恢复的后缀立即再删,
+        // 不用反复点击或重启微信
+        Thread recheck = new Thread(new Runnable() {
+            @Override public void run() {
+                int[] delays = {5, 10, 15};
+                for (int d : delays) {
+                    try { Thread.sleep(d * 1000L); }
+                    catch (InterruptedException e) { return; }
+                    try { dateWatchdog(); } catch (Throwable ignored) {}
+                }
+            }
+        }, "WxRemark-remove-recheck");
+        recheck.setDaemon(true);
+        recheck.start();
     }
 
     private void executeLabelAdd(Object db) {
