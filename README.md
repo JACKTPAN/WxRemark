@@ -9,7 +9,7 @@ LSPosed 模块：根据添加好友的时间自动给微信好友备注追加日
   901/903 个好友命中，日精度，`updated=901, sourceOfficial=901, errors=0`），
   1.2 写死优先使用该字段，候选探测保留为兜底，个别好友无官方值时
   回退最早消息/好友请求时间近似。
-- 包名 `com.pan.wxremark`，版本 **2.2 (versionCode 13)**，与 1.0~2.1
+- 包名 `io.github.jacktpan.wxremark`（2.17 起，原 `com.pan.wxremark`），版本 **2.17 (versionCode 28)**，与 1.0~2.1
   同一签名，可直接覆盖升级。双入口：经典 Xposed API 82（legacy）+
   libxposed API 102（`META-INF/xposed/`），兼容 LSPosed / Vector。
   minSdk 26。目标环境：REDMI K80 Pro / 澎湃 4.0.4.0 / LSPosed（1.9 起模块 App 不需要 root 授权）。
